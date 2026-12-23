@@ -1003,6 +1003,9 @@ function checkFallback() {
         "AUS"
       ) +
 
+      "<br>Abrufmodus: " +
+      (useLegacyElkosRefresh ? "Kompatibilität" : "Einzelabruf") +
+
       "<br>Refresh läuft: " +
       String(
         refreshRequestRunning
@@ -1730,6 +1733,12 @@ function requestElkosSnapshot() {
         );
 
 
+      // Eine verspätete Snapshot-Antwort darf den neueren Einzelabruf nicht zurücksetzen.
+      if (!useLegacyElkosRefresh && savedAt > 0 && savedAt < lastAppliedSnapshotTs) {
+        checkFallback();
+        return;
+      }
+
       /*
        * Zeitpunkt des letzten ECHTEN erfolgreichen
        * ELKOS-Liveabrufs übernehmen.
@@ -1858,7 +1867,122 @@ function requestElkosSnapshot() {
    ELKOS LIVE REFRESH
    ========================================================= */
 
+// Kompatibilitätsmodus: ?legacy=1 stellt den bisherigen Doppelabruf wieder her.
+var useLegacyElkosRefresh = params.get("legacy") === "1";
+
 function requestElkosRefresh() {
+  if (refreshRequestRunning || globalFallbackActive) {
+    return;
+  }
+
+  if (useLegacyElkosRefresh) {
+    requestElkosRefreshLegacy();
+    return;
+  }
+
+  refreshRequestRunning = true;
+
+  // Der gemeinsame Worker-Endpunkt liefert Status UND Arbeitsplatzdaten.
+  // Deshalb ist kein zusätzlicher Snapshot-Request pro Erfolg erforderlich.
+  makeJsonpRequest(
+    SCRIPT_URL + "?bazstatus=1",
+    "elkosrefresh",
+    ELKOS_REFRESH_TIMEOUT,
+    function(data) {
+      refreshRequestRunning = false;
+      lastSuccess = Date.now();
+
+      if (!data || data.ok !== true) {
+        lastElkosDiagnostic = String(
+          (data && (data.message || data.bazStatusMessage)) ||
+          "ELKOS Statusabruf nicht erfolgreich"
+        );
+        checkFallback();
+        return;
+      }
+
+      // Bei einer abweichenden Worker-Version auf das bisherige API
+      // zurückfallen, statt unvollständige Arbeitsplatzdaten anzuzeigen.
+      if (
+        typeof data.bazStatusEnabled !== "boolean" ||
+        typeof data.bazStatusOk !== "boolean" ||
+        !Array.isArray(data.bazArbeitsplaetze) ||
+        (data.bazStatusEnabled === true &&
+         data.bazStatusOk === true &&
+         !(Number(data.bazSnapshotSavedAt) > 0))
+      ) {
+        useLegacyElkosRefresh = true;
+        lastElkosDiagnostic = "ELKOS API: Kompatibilitätsmodus";
+        console.warn("BAZ: gemeinsamer Status-Endpunkt unvollständig; bisheriger Abruf aktiv.");
+        requestElkosRefreshLegacy();
+        checkFallback();
+        return;
+      }
+
+      lastRefreshDurationMs = Number(data.originDurationMs || data.durationMs || 0);
+      if (data.bazTiming) {
+        lastAuthDurationMs = Number(data.bazTiming.authMs || 0);
+        lastElkosApiDurationMs = Number(data.bazTiming.elkosMs || 0);
+      }
+
+      if (data.bazStatusEnabled === false) {
+        elkosEnabled = false;
+        currentBazStatus = "DISABLED";
+        lastElkosSuccess = 0;
+        lastElkosDiagnostic = "";
+        hideStatusOverlay();
+        checkFallback();
+        return;
+      }
+
+      elkosEnabled = true;
+      if (data.bazStatusOk !== true) {
+        lastElkosDiagnostic = String(
+          (data.bazDiagnostic && data.bazDiagnostic.message) ||
+          data.bazStatusMessage || "ELKOS Live-Refresh nicht erfolgreich"
+        );
+        checkFallback();
+        return;
+      }
+
+      var status = String(data.bazStatus || "UNKNOWN").toUpperCase();
+      if (["CALL", "BUSY", "NORMAL", "OFFLINE"].indexOf(status) < 0) {
+        lastElkosDiagnostic = "ELKOS Status nicht eindeutig";
+        checkFallback();
+        return;
+      }
+
+      var savedAt = Number(data.bazSnapshotSavedAt);
+      var ageMs = Date.now() - savedAt;
+      if (!Number.isFinite(savedAt) || ageMs >= ELKOS_DATA_MAX_AGE_MS || ageMs < -5000) {
+        lastElkosDiagnostic = "ELKOS Snapshot nicht aktuell";
+        checkFallback();
+        return;
+      }
+
+      // Verspätete Antworten dürfen keinen neueren Status überschreiben.
+      if (savedAt >= lastAppliedSnapshotTs) {
+        lastElkosSuccess = savedAt;
+        lastAppliedSnapshotTs = savedAt;
+        lastElkosDiagnostic = String(
+          (data.bazDiagnostic && data.bazDiagnostic.message) || ""
+        );
+        applyBazStatus(data);
+      }
+
+      checkFallback();
+    },
+    function() {
+      refreshRequestRunning = false;
+      lastElkosDiagnostic = "ELKOS Live-Refresh: Timeout oder Netzwerkfehler";
+      // Bei Netzwerkfehlern keine zusätzlichen Anfragen auslösen.
+      checkFallback();
+    }
+  );
+}
+
+// Bisheriger Abruf als Sicherheitsnetz, unverändert.
+function requestElkosRefreshLegacy() {
 
   if (
     refreshRequestRunning ||
