@@ -1004,7 +1004,7 @@ function checkFallback() {
       ) +
 
       "<br>Abrufmodus: " +
-      (useLegacyElkosRefresh ? "Kompatibilität" : "Einzelabruf") +
+      (useLegacyElkosRefresh ? "Kompatibilität" : "Einzelabruf V2 (Bild + Status)") +
 
       "<br>Refresh läuft: " +
       String(
@@ -1411,6 +1411,71 @@ function makeJsonpRequest(
    BILD / DISPONENT
    ========================================================= */
 
+// Bild, Name und lokale Ausfallsicherung für beide Endpunkte zentral behandeln.
+var lastAppliedMetaTs = 0;
+var lastUnifiedMetaOkAt = 0;
+var lastUnifiedStatusOkAt = 0;
+
+function applyDoorMeta(data) {
+  if (!data || data.ok !== true || !data.url) {
+    return false;
+  }
+
+  lastSuccess = Date.now();
+  var metaTs = Number(data.updatedTs || 0);
+  // Ein später eintreffender älterer Ersatzabruf darf das Bild nicht zurücksetzen.
+  if (Number.isFinite(metaTs) && metaTs > 0) {
+    if (metaTs < lastAppliedMetaTs) return true;
+    lastAppliedMetaTs = metaTs;
+  }
+
+  if (data.name && String(data.name) !== lastKnownDisponentName) {
+    lastKnownDisponentName = String(data.name);
+    try {
+      localStorage.setItem("bazLastKnownDisponentName", lastKnownDisponentName);
+    } catch (e) {}
+  }
+
+  var neueUrl = String(data.url);
+  if (neueUrl !== lastKnownImageUrl) {
+    try {
+      localStorage.setItem("bazLastKnownImageUrl", neueUrl);
+      lastKnownImageUrl = neueUrl;
+    } catch (e) {}
+  }
+
+  // Bild nur bei einer Änderung oder leerem src erneut laden.
+  if (neueUrl !== currentUrl || !img.getAttribute("src")) {
+    currentUrl = neueUrl;
+    img.src = currentUrl + (currentUrl.indexOf("?") >= 0 ? "&" : "?") + "r=" + Date.now();
+  }
+
+  return true;
+}
+
+// Die bisherigen Timer bleiben als Sicherheitsnetz erhalten, ohne bei
+// einem erfolgreichen gemeinsamen Abruf eine weitere Anfrage zu erzeugen.
+function requestMetaIfNeeded() {
+  if (!useLegacyElkosRefresh &&
+      lastUnifiedMetaOkAt > 0 &&
+      Date.now() - lastUnifiedMetaOkAt < META_UPDATE_INTERVAL) {
+    return;
+  }
+  requestMeta();
+}
+
+function requestElkosSnapshotIfNeeded() {
+  if (!useLegacyElkosRefresh &&
+      lastUnifiedStatusOkAt > 0 &&
+      Date.now() - lastUnifiedStatusOkAt < ELKOS_SNAPSHOT_INTERVAL &&
+      (elkosEnabled === false ||
+       (lastElkosSuccess > 0 &&
+        Date.now() - lastElkosSuccess < ELKOS_DATA_MAX_AGE_MS))) {
+    return;
+  }
+  requestElkosSnapshot();
+}
+
 function requestMeta() {
 
   if (
@@ -1481,90 +1546,8 @@ function requestMeta() {
         false;
 
 
-      if (
-        data &&
-        data.ok === true &&
-        data.url
-      ) {
-
-        lastSuccess =
-          Date.now();
-
-
-        if (data.name) {
-
-          lastKnownDisponentName =
-            String(
-              data.name
-            );
-
-          try {
-
-            localStorage.setItem(
-              "bazLastKnownDisponentName",
-              lastKnownDisponentName
-            );
-
-          } catch (e) {}
-        }
-
-
-        var neueUrl =
-          String(
-            data.url
-          );
-
-
-        /*
-         * Letztes gültiges Bild lokal sichern.
-         * Das Dashboard/Apps Script bleibt die Datenquelle;
-         * localStorage ist nur die Anzeige-Ausfallsicherung.
-         */
-        try {
-
-          localStorage.setItem(
-            "bazLastKnownImageUrl",
-            neueUrl
-          );
-
-          lastKnownImageUrl =
-            neueUrl;
-
-        } catch (e) {}
-
-
-        /*
-         * Bild beim ersten erfolgreichen META-Aufruf
-         * IMMER setzen. Danach nur bei Änderung oder wenn
-         * das img-Element noch keine Quelle hat.
-         */
-        if (
-          neueUrl !== currentUrl ||
-          !img.getAttribute("src")
-        ) {
-
-          currentUrl =
-            neueUrl;
-
-
-          img.src =
-            currentUrl +
-            (
-              currentUrl.indexOf("?") >= 0
-                ? "&"
-                : "?"
-            ) +
-            "r=" +
-            Date.now();
-        }
-
-
-        checkFallback();
-
-      } else {
-
-        checkFallback();
-      }
+      applyDoorMeta(data);
+      checkFallback();
 
 
       cleanupMeta();
@@ -1901,6 +1884,12 @@ function requestElkosRefresh() {
         return;
       }
 
+      // Der gemeinsame Endpunkt enthält auch Bild- und Namensdaten.
+      // Fehlen sie, bleibt der separate META-Timer als Ersatz aktiv.
+      if (applyDoorMeta(data)) {
+        lastUnifiedMetaOkAt = Date.now();
+      }
+
       // Bei einer abweichenden Worker-Version auf das bisherige API
       // zurückfallen, statt unvollständige Arbeitsplatzdaten anzuzeigen.
       if (
@@ -1926,6 +1915,7 @@ function requestElkosRefresh() {
       }
 
       if (data.bazStatusEnabled === false) {
+        lastUnifiedStatusOkAt = Date.now();
         elkosEnabled = false;
         currentBazStatus = "DISABLED";
         lastElkosSuccess = 0;
@@ -1959,6 +1949,9 @@ function requestElkosRefresh() {
         checkFallback();
         return;
       }
+
+      // Ein frischer vollständiger Abruf ersetzt den periodischen Snapshot.
+      lastUnifiedStatusOkAt = Date.now();
 
       // Verspätete Antworten dürfen keinen neueren Status überschreiben.
       if (savedAt >= lastAppliedSnapshotTs) {
@@ -2347,7 +2340,7 @@ checkGlobalFallbackStatus();
  * Bild / Disponent
  */
 setInterval(
-  requestMeta,
+  requestMetaIfNeeded,
   META_UPDATE_INTERVAL
 );
 
@@ -2357,7 +2350,7 @@ setInterval(
  * Das ist KEIN ELKOS-Liveabruf.
  */
 setInterval(
-  requestElkosSnapshot,
+  requestElkosSnapshotIfNeeded,
   ELKOS_SNAPSHOT_INTERVAL
 );
 
